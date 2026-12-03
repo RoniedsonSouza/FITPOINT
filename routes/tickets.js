@@ -24,6 +24,7 @@ const {
   describeRefundSource
 } = require('../services/ticketRefunds');
 const { parseTimestampInstant, serializeTimestampForApi } = require('../services/datetime');
+const { logEvent, captureException } = require('../services/observability');
 
 function generateTicketCode() {
   return crypto.randomUUID().replace(/-/g, '').slice(0, 16).toUpperCase();
@@ -606,7 +607,12 @@ router.post('/checkout', async (req, res) => {
           buyerName: String(buyer_name).trim()
         });
       } catch (mpErr) {
-        console.error('Erro ao criar pagamento Pix:', mpErr);
+        captureException(mpErr, {
+          event: 'mp.payment_failed',
+          order_id: order.id,
+          payment_method: 'pix',
+          reason: 'create_failed'
+        });
         await releaseOrderStock(order.id);
         return res.status(502).json({
           error: 'Não foi possível gerar o Pix agora. Tente novamente em instantes.'
@@ -619,6 +625,15 @@ router.post('/checkout', async (req, res) => {
          WHERE id = $2`,
         [String(pix.id), order.id]
       );
+
+      logEvent('mp.ticket_checkout_created', {
+        order_id: order.id,
+        payment_id: String(pix.id),
+        payment_method: 'pix',
+        lot_id: lot.id,
+        event_id: lot.event_id,
+        quantity: qty
+      });
 
       return res.status(201).json({
         order_id: order.id,
@@ -651,7 +666,12 @@ router.post('/checkout', async (req, res) => {
         identificationNumber: card.identification_number
       });
     } catch (mpErr) {
-      console.error('Erro ao criar pagamento com cartão:', mpErr);
+      captureException(mpErr, {
+        event: 'mp.payment_failed',
+        order_id: order.id,
+        payment_method: 'card',
+        reason: 'create_failed'
+      });
       await releaseOrderStock(order.id);
       return res.status(502).json({
         error: 'Não foi possível processar o cartão agora. Tente novamente ou pague com Pix.'
@@ -659,11 +679,29 @@ router.post('/checkout', async (req, res) => {
     }
 
     if (payment.status === 'approved') {
+      logEvent('mp.ticket_checkout_created', {
+        order_id: order.id,
+        payment_id: String(payment.id),
+        payment_method: 'card',
+        lot_id: lot.id,
+        event_id: lot.event_id,
+        quantity: qty
+      });
+      logEvent('mp.payment_approved', {
+        order_id: order.id,
+        payment_id: String(payment.id),
+        source: 'checkout'
+      });
       try {
         await fulfillPaidOrder(order.id, payment.id);
       } catch (fulfillErr) {
         // Pagamento aprovado; webhook/sync completam a emissão depois
-        console.error('Pagamento aprovado, falha ao emitir ingressos agora:', fulfillErr);
+        captureException(fulfillErr, {
+          reason: 'fulfill_failed',
+          order_id: order.id,
+          payment_id: String(payment.id),
+          source: 'checkout'
+        });
       }
       return res.status(201).json({
         order_id: order.id,
@@ -682,6 +720,14 @@ router.post('/checkout', async (req, res) => {
          WHERE id = $2`,
         [String(payment.id), order.id]
       );
+      logEvent('mp.ticket_checkout_created', {
+        order_id: order.id,
+        payment_id: String(payment.id),
+        payment_method: 'card',
+        lot_id: lot.id,
+        event_id: lot.event_id,
+        quantity: qty
+      });
       return res.status(201).json({
         order_id: order.id,
         payment_method: 'card',
@@ -692,7 +738,22 @@ router.post('/checkout', async (req, res) => {
       });
     }
 
-    // Recusado
+    logEvent('mp.ticket_checkout_created', {
+      order_id: order.id,
+      payment_id: payment.id != null ? String(payment.id) : undefined,
+      payment_method: 'card',
+      lot_id: lot.id,
+      event_id: lot.event_id,
+      quantity: qty
+    });
+    logEvent('mp.payment_failed', {
+      order_id: order.id,
+      payment_id: payment.id != null ? String(payment.id) : undefined,
+      payment_method: 'card',
+      status: payment.status,
+      status_detail: payment.status_detail,
+      reason: 'rejected'
+    }, 'warn');
     await releaseOrderStock(order.id);
     return res.status(402).json({
       error: friendlyCardError(payment.status_detail),
@@ -704,7 +765,7 @@ router.post('/checkout', async (req, res) => {
     } catch (_) {
       /* ignore */
     }
-    console.error('Erro no checkout:', error);
+    captureException(error, { event: 'mp.payment_failed', reason: 'checkout_error' });
     res.status(500).json({ error: 'Erro ao iniciar checkout' });
   } finally {
     client.release();
@@ -713,13 +774,19 @@ router.post('/checkout', async (req, res) => {
 
 // Webhook Mercado Pago
 router.post('/webhooks/mercadopago', async (req, res) => {
+  let dataId;
   try {
     const topic = req.query.topic || req.query.type || req.body?.type || req.body?.action;
-    const dataId =
+    dataId =
       req.query['data.id'] ||
       req.query.id ||
       req.body?.data?.id ||
       req.body?.id;
+
+    logEvent('mp.webhook_received', {
+      topic: topic ? String(topic).slice(0, 80) : undefined,
+      payment_id: dataId != null ? String(dataId).slice(0, 64) : undefined
+    });
 
     // Responde rápido; processa em seguida
     res.status(200).json({ received: true });
@@ -744,7 +811,10 @@ router.post('/webhooks/mercadopago', async (req, res) => {
             .update(manifest)
             .digest('hex');
           if (computed !== hash) {
-            console.warn('Webhook MP: assinatura inválida');
+            logEvent('mp.webhook_invalid', {
+              reason: 'invalid_signature',
+              payment_id: dataId != null ? String(dataId).slice(0, 64) : undefined
+            }, 'warn');
             return;
           }
         }
@@ -766,18 +836,33 @@ router.post('/webhooks/mercadopago', async (req, res) => {
     const orderId = parseInt(externalRef, 10);
 
     if (!orderId) {
-      console.warn('Webhook MP: external_reference inválido', externalRef);
+      logEvent('mp.webhook_invalid', {
+        reason: 'invalid_external_reference',
+        payment_id: dataId != null ? String(dataId).slice(0, 64) : undefined
+      }, 'warn');
       return;
     }
 
     if (status === 'approved') {
       await fulfillPaidOrder(orderId, payment.id);
+      logEvent('mp.payment_approved', {
+        order_id: orderId,
+        payment_id: String(payment.id),
+        source: 'webhook'
+      });
     } else if (
       status === 'cancelled' ||
       status === 'rejected' ||
       status === 'refunded' ||
       status === 'charged_back'
     ) {
+      logEvent('mp.payment_failed', {
+        order_id: orderId,
+        payment_id: payment.id != null ? String(payment.id) : undefined,
+        status,
+        source: 'webhook',
+        reason: status
+      }, 'warn');
       await releaseOrderStock(orderId);
       // Pedido já pago: o estorno no MP precisa invalidar os ingressos aqui
       if (status === 'refunded' || status === 'charged_back') {
@@ -792,8 +877,18 @@ router.post('/webhooks/mercadopago', async (req, res) => {
         });
       }
     }
+
+    logEvent('mp.webhook_processed', {
+      order_id: orderId,
+      payment_id: payment.id != null ? String(payment.id) : undefined,
+      status
+    });
   } catch (error) {
-    console.error('Erro no webhook Mercado Pago:', error);
+    captureException(error, {
+      event: 'mp.webhook_invalid',
+      reason: 'processing_error',
+      payment_id: dataId != null ? String(dataId).slice(0, 64) : undefined
+    });
   }
 });
 
@@ -1274,9 +1369,14 @@ router.post('/orders/:id/sync', async (req, res) => {
     }
 
     await fulfillPaidOrder(orderId, approved.id);
+    logEvent('mp.payment_approved', {
+      order_id: orderId,
+      payment_id: String(approved.id),
+      source: 'sync'
+    });
     return res.json({ status: 'paid', synced: true });
   } catch (error) {
-    console.error('Erro ao sincronizar pedido:', error);
+    captureException(error, { event: 'mp.payment_failed', reason: 'sync_error' });
     res.status(500).json({ error: 'Erro ao sincronizar pedido' });
   }
 });

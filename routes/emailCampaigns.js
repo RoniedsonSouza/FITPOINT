@@ -13,6 +13,7 @@ const {
   looksLikeCampaignHtml,
   sanitizeCampaignHtml
 } = require('../services/email');
+const { logEvent, captureException } = require('../services/observability');
 
 function mapCampaignRow(row) {
   const rawBody = row.body || '';
@@ -264,10 +265,16 @@ router.post('/', async (req, res) => {
 
     await client.query('COMMIT');
 
+    logEvent('email.campaign_started', {
+      campaign_id: campaign.id,
+      theme,
+      total_count: resolved.count
+    });
+
     res.status(201).json(mapCampaignRow(campaign));
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
-    console.error('Erro ao criar campanha de e-mail:', error);
+    captureException(error, { event: 'email.campaign_failed', reason: 'create_failed' });
     res.status(500).json({ error: 'Erro ao criar campanha' });
   } finally {
     client.release();

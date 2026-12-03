@@ -1,6 +1,7 @@
 const { getClient, table } = require('../config/database');
 const { sendCampaignEmail } = require('./email');
 const { isEmailUnsubscribed } = require('./emailUnsubscribes');
+const { logEvent, captureException } = require('./observability');
 
 const POLL_INTERVAL_MS = 3000;
 const RATE_LIMIT_MS = 1000;
@@ -113,6 +114,13 @@ async function markJobFailure(client, job, errorMessage) {
        WHERE id = $1`,
       [job.id, message]
     );
+    logEvent('email.campaign_failed', {
+      campaign_id: job.campaign_id,
+      job_id: job.id,
+      attempts,
+      reason: 'send_failed',
+      error: message
+    }, 'error');
     return;
   }
 
@@ -211,7 +219,12 @@ async function processOneJob() {
         await clientFail.query('COMMIT');
       } catch (err) {
         await clientFail.query('ROLLBACK').catch(() => {});
-        console.error('[emailCampaignWorker] falha ao gravar erro do job:', err.message);
+        captureException(err, {
+          event: 'email.campaign_failed',
+          reason: 'persist_failed',
+          campaign_id: job.campaign_id,
+          job_id: job.id
+        });
       } finally {
         clientFail.release();
       }
@@ -220,7 +233,7 @@ async function processOneJob() {
     return true;
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
-    console.error('[emailCampaignWorker] erro no ciclo:', err.message);
+    captureException(err, { event: 'email.campaign_failed', reason: 'worker_cycle' });
     return false;
   } finally {
     client.release();
@@ -243,15 +256,17 @@ async function tick() {
 
 function startEmailCampaignWorker() {
   if (timer) return;
-  console.log('[emailCampaignWorker] iniciado (fila Postgres)');
+  logEvent('email.worker_started', {});
   timer = setInterval(() => {
     tick().catch((err) => {
-      console.error('[emailCampaignWorker] tick falhou:', err.message);
+      captureException(err, { event: 'email.campaign_failed', reason: 'worker_tick' });
     });
   }, POLL_INTERVAL_MS);
   // Não impedir o processo de encerrar por causa do timer
   if (typeof timer.unref === 'function') timer.unref();
-  tick().catch(() => {});
+  tick().catch((err) => {
+    captureException(err, { event: 'email.campaign_failed', reason: 'worker_tick' });
+  });
 }
 
 function stopEmailCampaignWorker() {

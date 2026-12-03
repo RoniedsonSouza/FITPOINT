@@ -14,6 +14,7 @@ const {
   loadUserById,
   isValidEmail
 } = require('../config/auth');
+const { logEvent, captureException } = require('../services/observability');
 
 function userResponse(row) {
   return publicUser(row);
@@ -26,26 +27,32 @@ router.post('/login', async (req, res) => {
     const { password } = req.body;
 
     if (!login || !password) {
+      logEvent('auth.login_failed', { reason: 'missing_credentials' }, 'warn');
       return res.status(400).json({ error: 'E-mail e senha são obrigatórios' });
     }
 
     const user = await loadUserByLogin(login);
 
     if (!user) {
+      logEvent('auth.login_failed', { reason: 'invalid_credentials' }, 'warn');
       return res.status(401).json({ error: 'Credenciais inválidas' });
     }
 
     if (user.active === false) {
+      logEvent('auth.login_failed', { reason: 'inactive', user_id: user.id }, 'warn');
       return res.status(403).json({ error: 'Usuário desativado' });
     }
 
     const isValidPassword = await comparePassword(password, user.password_hash);
     if (!isValidPassword) {
+      logEvent('auth.login_failed', { reason: 'invalid_credentials', user_id: user.id }, 'warn');
       return res.status(401).json({ error: 'Credenciais inválidas' });
     }
 
     const token = generateToken(user);
     const pub = userResponse(user);
+
+    logEvent('auth.login_success', { user_id: user.id });
 
     res.json({
       message: 'Login realizado com sucesso',
@@ -54,7 +61,7 @@ router.post('/login', async (req, res) => {
       mustChangePassword: pub.mustChangePassword
     });
   } catch (error) {
-    console.error('Erro no login:', error);
+    captureException(error, { event: 'auth.login_failed', reason: 'error' });
     res.status(500).json({ error: 'Erro ao realizar login' });
   }
 });
